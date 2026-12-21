@@ -53708,9 +53708,9 @@ function buildCloudSettingsPayload(settings, categories, defaultSocialLinks) {
 		enableDelivery: Boolean(settings.enableDelivery),
 		paymentTiming: settings.paymentTiming === "before" ? "before" : "after",
 		enablePaymentMethodSelection: Boolean(settings.enablePaymentMethodSelection),
-		customerNameStorefront: settings.customerNameStorefront || "optional",
-		customerNameKiosk: settings.customerNameKiosk || "optional",
-		customerNamePos: settings.customerNamePos || "optional",
+		customerNameStorefront: settings.customerNameStorefront === "hidden" || settings.customerNameStorefront === "required" ? settings.customerNameStorefront : "optional",
+		customerNameKiosk: settings.customerNameKiosk === "hidden" || settings.customerNameKiosk === "required" ? settings.customerNameKiosk : "optional",
+		customerNamePos: settings.customerNamePos === "hidden" || settings.customerNamePos === "required" ? settings.customerNamePos : "optional",
 		productLayout: settings.productLayout === "horizontal" ? "horizontal" : "grid",
 		socialLinks: mergeSocialLinks(defaultSocialLinks, settings.socialLinks)
 	};
@@ -54076,9 +54076,12 @@ function buildOrderId() {
 	const rand = Math.random().toString(36).slice(2, 8);
 	return `ord-${Date.now()}-${rand}`;
 }
-function describeCloudError(err, lang) {
+function describeCloudError(err, lang, signedInAsAdmin = false) {
 	const msg = err instanceof Error ? err.message : String(err || "");
-	if (/permission|insufficient/i.test(msg)) return lang === "en" ? "Cloud write denied. Sign in with the authorized admin Google account." : "تم رفض الحفظ في قاعدة البيانات. تأكد من تسجيل الدخول بحساب Google للمدير.";
+	if (/permission|insufficient/i.test(msg)) {
+		if (signedInAsAdmin) return lang === "en" ? "Firestore rules rejected this save even though you are signed in. Refresh the page and try again, or check the image size." : "تم رفض الحفظ من قواعد قاعدة البيانات رغم تسجيل الدخول. حدّث الصفحة (F5) وحاول مجدداً أو تأكد من حجم الشعار والبيانات.";
+		return lang === "en" ? "Cloud write denied. Sign in with the authorized admin Google account." : "تم رفض الحفظ في قاعدة البيانات. تأكد من تسجيل الدخول بحساب Google للمدير.";
+	}
 	if (/quota|resource-exhausted/i.test(msg)) return lang === "en" ? "Firebase free quota reached. Wait for reset or check usage." : "تم الوصول لحد الخطة المجانية في Firebase. راجع صفحة الاستهلاك.";
 	if (/exceeds|maximum size|too large/i.test(msg)) return lang === "en" ? "Image or document is too large for Firestore. Try a smaller photo." : "حجم الصورة أو البيانات أكبر من حد قاعدة البيانات. اختر صورة أصغر.";
 	return lang === "en" ? "Could not sync with cloud database. Check connection and try again." : "تعذر المزامنة مع قاعدة البيانات السحابية. تحقق من الاتصال وحاول مرة أخرى.";
@@ -54500,7 +54503,11 @@ var StoreProvider = ({ children }) => {
 		const unsubOrders = onSnapshot(query(collection(db, "orders"), orderBy("createdAt", "desc"), limit(120)), (snap) => {
 			setCloudStatus("connected");
 			if (snap.empty) {
-				if (initialOrdersSnapshotHandledRef.current) setOrders([]);
+				if (!snap.metadata.fromCache || initialOrdersSnapshotHandledRef.current) {
+					ordersRef.current = [];
+					setOrders([]);
+					customerInfoCacheRef.current.clear();
+				}
 				initialOrdersSnapshotHandledRef.current = true;
 				return;
 			}
@@ -54579,7 +54586,7 @@ var StoreProvider = ({ children }) => {
 			});
 		}, (error) => {
 			console.warn("Orders snapshot error:", error);
-			setLastCloudError(describeCloudError(error, languageRef.current));
+			setLastCloudError(describeCloudError(error, languageRef.current, Boolean(auth.currentUser && isAdminUserRef.current)));
 			handleFirestoreError(error, OperationType.LIST, "orders");
 		});
 		return () => {
@@ -54672,7 +54679,8 @@ var StoreProvider = ({ children }) => {
 			}
 			return true;
 		} catch (err) {
-			const msg = describeCloudError(err, languageRef.current);
+			console.error("Firestore settings save failed:", err);
+			const msg = describeCloudError(err, languageRef.current, Boolean(auth.currentUser && isAdminUserRef.current));
 			setCloudStatus("local");
 			setSettingsSaveState("error");
 			setLastCloudError(msg);
@@ -54748,7 +54756,8 @@ var StoreProvider = ({ children }) => {
 			setLastCloudError(null);
 			notify(languageRef.current === "en" ? "Logo, colors, categories, and catalog synced to cloud." : "تم رفع الشعار والألوان والأقسام والمنتجات إلى قاعدة البيانات بنجاح.");
 		} catch (err) {
-			const msg = describeCloudError(err, languageRef.current);
+			console.error("Firestore catalog sync failed:", err);
+			const msg = describeCloudError(err, languageRef.current, Boolean(auth.currentUser && isAdminUserRef.current));
 			setCloudStatus("local");
 			setLastCloudError(msg);
 			notify(msg);
@@ -54947,7 +54956,7 @@ var StoreProvider = ({ children }) => {
 	const updateOrderStatus = import_react.useCallback(async (orderId, nextStatus) => {
 		const target = ordersRef.current.find((o) => o.id === orderId);
 		if (!target) return false;
-		if (!canTransitionStatus(target.status, nextStatus, isAdminUser || !user)) {
+		if (!canTransitionStatus(target.status, nextStatus, isAdminUserRef.current || !auth.currentUser)) {
 			notify(languageRef.current === "en" ? "Cannot revert completed/cancelled order." : "لا يمكن الرجوع بحالة طلب مكتمل أو ملغي إلا بصلاحية المدير.");
 			return false;
 		}
@@ -54957,28 +54966,25 @@ var StoreProvider = ({ children }) => {
 			updatedAt: (/* @__PURE__ */ new Date()).toISOString()
 		};
 		persistOrderUpdate(updated);
-		if (isStaffUser && auth.currentUser) try {
-			const batch = writeBatch(db);
-			batch.update(Ye(db, "orders", orderId), {
+		if (isStaffUserRef.current && auth.currentUser) try {
+			await updateDoc(Ye(db, "orders", orderId), {
 				status: nextStatus,
 				updatedAt: serverTimestamp()
 			});
-			batch.update(Ye(db, "orderStatus", orderId), {
+			await updateDoc(Ye(db, "orderStatus", orderId), {
 				status: nextStatus,
 				updatedAt: serverTimestamp()
-			});
-			await batch.commit();
+			}).catch(() => {});
 		} catch (err) {
-			console.warn("Status cloud sync skipped:", err);
+			console.error("Status cloud sync failed:", orderId, err);
+			persistOrderUpdate(target);
+			const msg = describeCloudError(err, languageRef.current, Boolean(auth.currentUser && isAdminUserRef.current));
+			setLastCloudError(msg);
+			notify(msg);
+			return false;
 		}
 		return true;
-	}, [
-		isAdminUser,
-		isStaffUser,
-		notify,
-		persistOrderUpdate,
-		user
-	]);
+	}, [notify, persistOrderUpdate]);
 	const toggleOrderPaid = import_react.useCallback(async (orderId) => {
 		const target = ordersRef.current.find((o) => o.id === orderId);
 		if (!target) return;
@@ -55071,51 +55077,64 @@ var StoreProvider = ({ children }) => {
 			notify(languageRef.current === "en" ? "Demo invoice removed." : "تم حذف الفاتورة التجريبية.");
 			return;
 		}
-		if (isAdminUser && auth.currentUser) {
+		if (isAdminUserRef.current && auth.currentUser) {
 			try {
-				const batch = writeBatch(db);
-				batch.delete(Ye(db, "orders", orderId, "customer", "info"));
-				batch.delete(Ye(db, "orders", orderId));
-				batch.delete(Ye(db, "orderStatus", orderId));
-				await batch.commit();
+				await deleteDoc(Ye(db, "orders", orderId));
+				await Promise.allSettled([deleteDoc(Ye(db, "orders", orderId, "customer", "info")), deleteDoc(Ye(db, "orderStatus", orderId))]);
 				setLastCloudError(null);
 				notify(languageRef.current === "en" ? "Invoice permanently deleted." : "تم حذف الفاتورة نهائياً من النظام والسحابة.");
 			} catch (err) {
-				const msg = describeCloudError(err, languageRef.current);
+				console.error("Firestore order delete failed:", orderId, err);
+				if (target) {
+					const restored = [target, ...ordersRef.current.filter((o) => o.id !== orderId)];
+					ordersRef.current = restored;
+					setOrders(restored);
+				}
+				const msg = describeCloudError(err, languageRef.current, true);
 				setLastCloudError(msg);
 				notify(msg);
 			}
 			return;
 		}
 		notify(languageRef.current === "en" ? "Invoice removed locally only. Sign in with Google to delete from cloud." : "تم حذف الفاتورة محلياً فقط. سجّل الدخول بحساب Google لحذفها من السحابة.");
-	}, [isAdminUser, notify]);
+	}, [notify]);
 	const clearAllOrders = import_react.useCallback(async () => {
-		const existingIds = ordersRef.current.filter((o) => o.ownerId !== "seed").map((o) => o.id);
+		const previousOrders = ordersRef.current;
+		const existingIds = previousOrders.filter((o) => o.ownerId !== "seed").map((o) => o.id);
 		ordersRef.current = [];
 		setOrders([]);
 		customerInfoCacheRef.current.clear();
 		channelRef.current?.postMessage({ type: "ORDERS_CLEAR" });
-		if (isAdminUser && auth.currentUser && existingIds.length > 0) try {
-			const CHUNK = 100;
+		if (isAdminUserRef.current && auth.currentUser && existingIds.length > 0) {
+			const failedIds = /* @__PURE__ */ new Set();
+			let lastErr = null;
+			const CHUNK = 25;
 			for (let i = 0; i < existingIds.length; i += CHUNK) {
 				const slice = existingIds.slice(i, i + CHUNK);
-				const batch = writeBatch(db);
-				for (const id of slice) {
-					batch.delete(Ye(db, "orders", id, "customer", "info"));
-					batch.delete(Ye(db, "orders", id));
-					batch.delete(Ye(db, "orderStatus", id));
-				}
-				await batch.commit();
+				(await Promise.allSettled(slice.map(async (id) => {
+					await deleteDoc(Ye(db, "orders", id));
+					await Promise.allSettled([deleteDoc(Ye(db, "orders", id, "customer", "info")), deleteDoc(Ye(db, "orderStatus", id))]);
+				}))).forEach((res, idx) => {
+					if (res.status === "rejected") {
+						failedIds.add(slice[idx]);
+						lastErr = res.reason;
+					}
+				});
+			}
+			if (failedIds.size > 0) {
+				console.error("Firestore clearAllOrders partial failure:", Array.from(failedIds), lastErr);
+				const remaining = previousOrders.filter((o) => failedIds.has(o.id));
+				ordersRef.current = remaining;
+				setOrders(remaining);
+				const msg = describeCloudError(lastErr, languageRef.current, true);
+				setLastCloudError(msg);
+				notify(msg);
+				return;
 			}
 			setLastCloudError(null);
-		} catch (err) {
-			const msg = describeCloudError(err, languageRef.current);
-			setLastCloudError(msg);
-			notify(msg);
-			return;
 		}
 		notify(languageRef.current === "en" ? "Monthly invoices cleared." : "تم تصفير الفواتير وبدء شهر جديد بنجاح.");
-	}, [isAdminUser, notify]);
+	}, [notify]);
 	const upsertProduct = import_react.useCallback(async (product) => {
 		if (deletedProductIdsRef.current.has(product.id)) {
 			deletedProductIdsRef.current.delete(product.id);
